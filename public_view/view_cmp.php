@@ -2,10 +2,7 @@
 session_start();
 require_once '../includes/db.php';
 
-if (!isset($_SESSION['user_id'])) {
-    header("Location: ../login.php");
-    exit();
-}
+
 
 if (!isset($_GET['person_id'])) {
     die("❌ Missing person ID.");

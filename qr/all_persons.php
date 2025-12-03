@@ -1,6 +1,10 @@
 <?php
 session_start();
 require_once '../includes/db.php';
+require_once '../vendor/autoload.php';
+
+use Aws\S3\S3Client;
+use Aws\Exception\AwsException;
 
 if (!isset($_SESSION['user_id']) || $_SESSION['role'] !== 'QR_GENERATOR') {
     header("Location: ../login.php");
@@ -9,57 +13,66 @@ if (!isset($_SESSION['user_id']) || $_SESSION['role'] !== 'QR_GENERATOR') {
 include '../includes/navbar.php';
 $qr_user_id = $_SESSION['user_id'];
 
+// S3 config from env
+$s3Bucket   = getenv('S3_BUCKET') ?: 'blood-report-qr-storage';
+$awsRegion  = getenv('AWS_REGION') ?: 'ap-south-1';
+
+$s3 = new S3Client([
+    'version' => 'latest',
+    'region'  => $awsRegion,
+]);
+
+function getPresignedUrl($s3, $bucket, $key, $expires = '+30 minutes') {
+    try {
+        $cmd = $s3->getCommand('GetObject', ['Bucket' => $bucket, 'Key' => $key]);
+        $request = $s3->createPresignedRequest($cmd, $expires);
+        return (string) $request->getUri();
+    } catch (Exception $e) {
+        error_log("Presign URL error for $key: " . $e->getMessage());
+        return null;
+    }
+}
+
 $message = "";
 
-// Handle delete
+// Handle delete (delete DB rows and S3 object)
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['delete_id'])) {
     $deleteId = intval($_POST['delete_id']);
 
     try {
-        // Start transaction for data consistency
         $conn->beginTransaction();
-        
-        // First, get the QR code key before deleting the person
+
+        // get qr_key for this person and check ownership
         $stmt = $conn->prepare("SELECT qr_code_key FROM person_details WHERE id = ? AND created_by = ?");
         $stmt->execute([$deleteId, $qr_user_id]);
         $person = $stmt->fetch(PDO::FETCH_ASSOC);
-        
+
         if ($person) {
             $qrKey = $person['qr_code_key'];
-            $qrFilePath = "../qrcodes/person_$qrKey.png";
-            
-            // Delete related reports first
+            $s3Key = "qrcodes/person_{$qrKey}.png";
+
+            // Delete related reports
             $stmt = $conn->prepare("DELETE FROM report_details WHERE person_id = ?");
             $stmt->execute([$deleteId]);
 
-            // Then delete the person from database
+            // Delete person row
             $stmt = $conn->prepare("DELETE FROM person_details WHERE id = ? AND created_by = ?");
             $stmt->execute([$deleteId, $qr_user_id]);
-            
-            // If database deletion was successful, try to delete the QR code file
+
             if ($stmt->rowCount() > 0) {
+                // Attempt to delete from S3 (don't fail operation if S3 deletion fails)
                 $fileDeleted = false;
-                
-                // Check if QR code file exists and delete it
-                if (file_exists($qrFilePath)) {
-                    if (unlink($qrFilePath)) {
-                        $fileDeleted = true;
-                    } else {
-                        // Log the error but don't fail the entire operation
-                        error_log("Warning: Could not delete QR code file: $qrFilePath");
-                    }
+                try {
+                    $s3->deleteObject(['Bucket' => $s3Bucket, 'Key' => $s3Key]);
+                    $fileDeleted = true;
+                } catch (AwsException $e) {
+                    error_log("S3 delete error for $s3Key: " . $e->getMessage());
+                    $fileDeleted = false;
                 }
-                
-                // Commit the transaction
+
                 $conn->commit();
-                
-                if ($fileDeleted) {
-                    $message = "✅ Person, reports, and QR code file deleted successfully!";
-                } else {
-                    $message = "✅ Person and reports deleted successfully! (QR file may not exist or could not be removed)";
-                }
+                $message = $fileDeleted ? "✅ Person, reports, and QR code deleted (S3)!" : "✅ Person and reports deleted (QR not removed from S3).";
             } else {
-                // Rollback if person deletion failed
                 $conn->rollback();
                 $message = "❌ Error: Person not found or you don't have permission to delete.";
             }
@@ -67,20 +80,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['delete_id'])) {
             $conn->rollback();
             $message = "❌ Error: Person not found or you don't have permission to delete.";
         }
-        
     } catch (Exception $e) {
-        // Rollback transaction on any error
         $conn->rollback();
         $message = "❌ Error deleting person: " . $e->getMessage();
         error_log("Delete person error: " . $e->getMessage());
     }
 }
 
+// fetch persons
 $stmt = $conn->prepare("SELECT * FROM person_details WHERE created_by = ? ORDER BY id DESC");
 $stmt->execute([$qr_user_id]);
 $persons = $stmt->fetchAll(PDO::FETCH_ASSOC);
 ?>
-
 <!DOCTYPE html>
 <html>
 <head>
@@ -94,58 +105,13 @@ $persons = $stmt->fetchAll(PDO::FETCH_ASSOC);
                 <head>
                     <title>Print QR Code</title>
                     <style>
-                        body { 
-                            text-align: center; 
-                            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
-                            padding: 20px;
-                            background: #f8fafc;
-                        }
-                        .print-container {
-                            background: white;
-                            padding: 40px;
-                            border-radius: 20px;
-                            box-shadow: 0 10px 30px rgba(0,0,0,0.1);
-                            max-width: 450px;
-                            margin: auto;
-                        }
-                        h2 { 
-                            color: #10b981; 
-                            margin-bottom: 20px;
-                            font-size: 1.8em;
-                        }
-                        .person-info {
-                            background: #f8fafc;
-                            padding: 20px;
-                            border-radius: 12px;
-                            margin-bottom: 20px;
-                        }
-                        .qr-image { 
-                            border: 3px solid #10b981; 
-                            border-radius: 15px; 
-                            padding: 15px; 
-                            margin: 20px 0;
-                            display: inline-block;
-                            background: white;
-                        }
-                        .print-btn {
-                            background: linear-gradient(135deg, #10b981, #059669);
-                            color: white;
-                            border: none;
-                            padding: 15px 30px;
-                            border-radius: 12px;
-                            font-weight: 600;
-                            cursor: pointer;
-                            margin-top: 20px;
-                            font-size: 1.1em;
-                        }
-                        .print-btn:hover {
-                            transform: translateY(-2px);
-                            box-shadow: 0 5px 15px rgba(16, 185, 129, 0.3);
-                        }
-                        @media print {
-                            .print-btn { display: none; }
-                            body { background: white; }
-                        }
+                        body { text-align: center; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; padding: 20px; background: #f8fafc; }
+                        .print-container { background: white; padding: 40px; border-radius: 20px; box-shadow: 0 10px 30px rgba(0,0,0,0.1); max-width: 450px; margin: auto; }
+                        h2 { color: #10b981; margin-bottom: 20px; font-size: 1.8em; }
+                        .person-info { background: #f8fafc; padding: 20px; border-radius: 12px; margin-bottom: 20px; }
+                        .qr-image { border: 3px solid #10b981; border-radius: 15px; padding: 15px; margin: 20px 0; display: inline-block; background: white; }
+                        .print-btn { background: linear-gradient(135deg, #10b981, #059669); color: white; border: none; padding: 15px 30px; border-radius: 12px; font-weight: 600; cursor: pointer; margin-top: 20px; font-size: 1.1em; }
+                        @media print { .print-btn { display: none; } body { background: white; } }
                     </style>
                 </head>
                 <body>
@@ -158,9 +124,7 @@ $persons = $stmt->fetchAll(PDO::FETCH_ASSOC);
                         <div class="qr-image">
                             <img src="${imgSrc}" width="200" height="200" alt="QR Code">
                         </div>
-                        <p style="color: #6b7280; font-size: 0.9em; margin-top: 15px;">
-                            Scan this QR code to view blood reports
-                        </p>
+                        <p style="color: #6b7280; font-size: 0.9em; margin-top: 15px;">Scan this QR code to view blood reports</p>
                         <button class="print-btn" onclick="window.print()">🖨️ Print QR Code</button>
                     </div>
                 </body>
@@ -178,16 +142,10 @@ $persons = $stmt->fetchAll(PDO::FETCH_ASSOC);
         function filterPersons() {
             const searchTerm = document.getElementById('searchInput').value.toLowerCase();
             const tableRows = document.querySelectorAll('.persons-table tbody tr');
-            
             tableRows.forEach(row => {
                 const name = row.querySelector('.person-name').textContent.toLowerCase();
                 const phone = row.querySelector('.person-phone').textContent.toLowerCase();
-                
-                if (name.includes(searchTerm) || phone.includes(searchTerm)) {
-                    row.style.display = '';
-                } else {
-                    row.style.display = 'none';
-                }
+                if (name.includes(searchTerm) || phone.includes(searchTerm)) row.style.display = ''; else row.style.display = 'none';
             });
         }
     </script>
@@ -212,7 +170,7 @@ $persons = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
     <?php if ($message): ?>
         <div class="message <?php echo strpos($message, '❌') !== false ? 'error' : 'success'; ?>">
-            <?php echo $message; ?>
+            <?php echo htmlspecialchars($message); ?>
         </div>
     <?php endif; ?>
 
@@ -245,48 +203,29 @@ $persons = $stmt->fetchAll(PDO::FETCH_ASSOC);
                     <?php foreach ($persons as $person): ?>
                         <?php
                             $qrKey = $person['qr_code_key'];
-                            $qrImgPath = "../qrcodes/person_$qrKey.png";
-                            $qrLink = "../route_qr.php?person_id=$qrKey";
+                            $s3Key = "qrcodes/person_{$qrKey}.png";
+                            $qrUrl = getPresignedUrl($s3, $s3Bucket, $s3Key, '+30 minutes');
+                            if (!$qrUrl) $qrUrl = '../assets/img/placeholder.png';
+                            $qrLink = "../route_qr.php?person_id=" . urlencode($qrKey);
                         ?>
                         <tr>
-                            <td data-label="ID">
-                                <div class="person-id">#<?php echo $person['id']; ?></div>
-                            </td>
-                            <td data-label="Name">
-                                <div class="person-name">
-                                    <span>👤</span>
-                                    <?php echo htmlspecialchars($person['name']); ?>
-                                </div>
-                            </td>
-                            <td data-label="Age">
-                                <div class="person-age"><?php echo htmlspecialchars($person['age']); ?> years</div>
-                            </td>
-                            <td data-label="Phone">
-                                <div class="person-phone"><?php echo htmlspecialchars($person['ph_no']); ?></div>
-                            </td>
+                            <td data-label="ID"><div class="person-id">#<?php echo $person['id']; ?></div></td>
+                            <td data-label="Name"><div class="person-name"><span>👤</span> <?php echo htmlspecialchars($person['name']); ?></div></td>
+                            <td data-label="Age"><div class="person-age"><?php echo htmlspecialchars($person['age']); ?> years</div></td>
+                            <td data-label="Phone"><div class="person-phone"><?php echo htmlspecialchars($person['ph_no']); ?></div></td>
                             <td data-label="QR Code" class="qr-cell">
                                 <div class="qr-code-mini">
-                                    <img src="<?php echo $qrImgPath; ?>" alt="QR Code" width="50" height="50">
+                                    <img src="<?php echo htmlspecialchars($qrUrl); ?>" alt="QR Code" width="50" height="50">
                                 </div>
                             </td>
-                            <td data-label="Quick Link">
-                                <a href="<?php echo $qrLink; ?>" target="_blank" class="qr-link">
-                                    🔗 View Reports
-                                </a>
-                            </td>
+                            <td data-label="Quick Link"><a href="<?php echo $qrLink; ?>" target="_blank" class="qr-link">🔗 View Reports</a></td>
                             <td data-label="Actions">
                                 <div class="action-buttons">
-                                    <button class="btn btn-primary" onclick="printQRCode('<?php echo $qrImgPath; ?>', '<?php echo addslashes($person['name']); ?>', '<?php echo $person['ph_no']; ?>')">
-                                        🖨️ Print
-                                    </button>
-                                    <a href="<?php echo $qrLink; ?>" target="_blank" class="btn btn-secondary">
-                                        👁️ View
-                                    </a>
-                                    <form method="post" onsubmit="event.preventDefault(); confirmDelete(this);" style="display: inline;">
+                                    <button class="btn btn-primary" onclick="printQRCode('<?php echo htmlspecialchars($qrUrl); ?>', '<?php echo addslashes($person['name']); ?>', '<?php echo addslashes($person['ph_no']); ?>')">🖨️ Print</button>
+                                    <a href="<?php echo $qrLink; ?>" target="_blank" class="btn btn-secondary">👁️ View</a>
+                                    <form method="post" onsubmit="event.preventDefault(); confirmDelete(this);" style="display:inline;">
                                         <input type="hidden" name="delete_id" value="<?php echo $person['id']; ?>">
-                                        <button type="submit" class="btn btn-danger">
-                                            🗑️ Delete
-                                        </button>
+                                        <button type="submit" class="btn btn-danger">🗑️ Delete</button>
                                     </form>
                                 </div>
                             </td>
